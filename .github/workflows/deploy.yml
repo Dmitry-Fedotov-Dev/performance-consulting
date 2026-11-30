@@ -83,3 +83,9 @@ jobs:
           project: performance-consulting
           action: ${{ inputs.action || 'deploy' }}
           bundle: ${{ (github.event_name != 'workflow_dispatch' || inputs.action == 'deploy') && 'bundle.tar.gz' || '' }}
+
+      # новые и изменённые страницы — сразу в Bing, Яндекс и др. (Bing питает ChatGPT Search и Copilot)
+      - name: IndexNow
+        if: (github.event_name != 'schedule' || steps.sync.outputs.changed == 'true') && (github.event_name != 'workflow_dispatch' || inputs.action == 'deploy')
+        continue-on-error: true
+        run: node scripts/indexnow.mjs

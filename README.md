@@ -33,3 +33,9 @@ dist/                   готовый сайт, его и деплоим
 ## Перед публикацией
 
 Укажите настоящий домен в `siteUrl` в `site.config.json`. Он нужен для RSS, sitemap и превью ссылок в соцсетях.
+
+## Индексация
+
+- `robots.txt` + `sitemap.xml`, canonical, Open Graph, JSON-LD (Person/WebSite на главной, TechArticle на статьях).
+- `llms.txt` — краткая карта сайта для ИИ-агентов, `llms-full.txt` — все тексты в Markdown.
+- IndexNow: после каждого деплоя с изменениями `scripts/indexnow.mjs` отправляет адреса в Bing/Яндекс. Ключ — `indexNowKey` в конфиге, файл `/<ключ>.txt` кладётся в `dist/` при сборке.

@@ -7,6 +7,7 @@
   "siteUrl": "https://performance-consulting.openline.one",
   "basePath": "/",
   "lang": "ru",
+  "indexNowKey": "fe4a1bd0c0407ddae81d0b429d1dbe44",
   "links": [
     { "label": "Хабр", "url": "https://habr.com/ru/users/fedotov-dev/" },
     { "label": "GitHub", "url": "https://github.com/Dmitry-Fedotov-Dev" }

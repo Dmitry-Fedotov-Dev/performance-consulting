@@ -296,7 +296,21 @@ ${feed}
   </div>
 </section>`;
 
-  return layout({ title: '', description: cfg.tagline, body, canonical: '' });
+  const person = {
+    '@type': 'Person', '@id': absUrl('#person'), name: cfg.author, jobTitle: cfg.role, description: cfg.tagline,
+    url: absUrl(''), sameAs: cfg.links.map((l) => l.url),
+    knowsAbout: topTags.map(([t]) => t),
+  };
+  const jsonLd = {
+    '@context': 'https://schema.org',
+    '@graph': [
+      person,
+      { '@type': 'WebSite', '@id': absUrl('#site'), url: absUrl(''), name: cfg.siteTitle, inLanguage: 'ru', author: { '@id': absUrl('#person') } },
+      { '@type': 'ProfilePage', url: absUrl(''), mainEntity: { '@id': absUrl('#person') } },
+    ],
+  };
+  return layout({ title: '', description: cfg.tagline, body, canonical: '', type: 'profile',
+    extraHead: `<link rel="alternate" type="text/plain" title="llms.txt" href="${href('llms.txt')}">\n<script type="application/ld+json">${JSON.stringify(jsonLd).replace(/</g, '\\u003c')}</script>\n` });
 }
 
 function renderArticle(a, prev, next) {
@@ -307,7 +321,8 @@ function renderArticle(a, prev, next) {
   const jsonLd = {
     '@context': 'https://schema.org', '@type': a.kind === 'note' ? 'SocialMediaPosting' : 'TechArticle',
     headline: a.title, datePublished: a.published, inLanguage: 'ru',
-    author: { '@type': 'Person', name: cfg.author, url: absUrl('') },
+    author: { '@type': 'Person', '@id': absUrl('#person'), name: cfg.author, url: absUrl(''), sameAs: cfg.links.map((l) => l.url) },
+    mainEntityOfPage: absUrl(`articles/${a.slug}/`),
     url: absUrl(`articles/${a.slug}/`), sameAs: a.habrUrl, keywords: a.tags.join(', '),
     ...(a.cover ? { image: absUrl(`articles/${a.slug}/${a.cover}`) } : {}),
   };
@@ -464,6 +479,67 @@ await writeFile(path.join(DIST, 'sitemap.xml'), `<?xml version="1.0" encoding="U
 ${items.map((a) => `  <url><loc>${absUrl(`articles/${a.slug}/`)}</loc><lastmod>${a.published.slice(0, 10)}</lastmod></url>`).join('\n')}
 </urlset>
 `);
+// ---------- для ИИ-агентов и поисковиков ----------
+function toMarkdown(html) {
+  let s = html
+    .replace(/<div class="code">(?:<span class="code-lang">([^<]*)<\/span>)?<pre><code[^>]*>([\s\S]*?)<\/code><\/pre><\/div>/g,
+      (_, lang = '', code) => `\n\n\`\`\`${lang}\n${decodeEntities(code.replace(/<[^>]+>/g, '')).replace(/\n$/, '')}\n\`\`\`\n\n`)
+    .replace(/<a class="anchor"[^>]*>#<\/a>/g, '')
+    .replace(/<h([2-4])[^>]*>([\s\S]*?)<\/h\1>/g, (_, n, t) => `\n\n${'#'.repeat(Number(n))} ${stripTags(t)}\n\n`)
+    .replace(/<table[^>]*>([\s\S]*?)<\/table>/g, (_, t) => {
+      const rows = [...t.matchAll(/<tr>([\s\S]*?)<\/tr>/g)]
+        .map((r) => [...r[1].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)].map((c) => stripTags(c[1]).replace(/\|/g, '\\|')));
+      if (!rows.length) return '';
+      const line = (r) => `| ${r.join(' | ')} |`;
+      return `\n\n${[line(rows[0]), line(rows[0].map(() => '---')), ...rows.slice(1).map(line)].join('\n')}\n\n`;
+    })
+    .replace(/<li[^>]*>/g, '\n- ')
+    .replace(/<figcaption>([\s\S]*?)<\/figcaption>/g, (_, t) => `\n*${stripTags(t)}*\n`)
+    .replace(/<img[^>]*alt="([^"]+)"[^>]*>/g, '[изображение: $1]')
+    .replace(/<a href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g, (_, u, t) => `[${stripTags(t)}](${u.startsWith('/') ? absUrl(u) : u})`)
+    .replace(/<(strong|b)>([\s\S]*?)<\/\1>/g, '**$2**')
+    .replace(/<code>([\s\S]*?)<\/code>/g, '`$1`')
+    .replace(/<\/(p|ul|ol|table|figure|blockquote)>/g, '\n\n')
+    .replace(/<[^>]+>/g, '');
+  // декодируем сущности вне блоков кода (в коде уже декодировано)
+  s = s.split(/(```[\s\S]*?```)/).map((part, i) => (i % 2 ? part : decodeEntities(part))).join('');
+  return s.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+const llmsIntro = `# ${cfg.author} — ${cfg.role}
+
+> ${cfg.tagline}
+
+Персональный сайт и лента публикаций ${cfg.author}. Статьи — первоисточники, опубликованные также на Хабре (${cfg.links.find((l) => /habr/.test(l.url))?.url || ''}). Темы: ${[...new Set(items.flatMap((a) => a.tags.map((t) => t.toLowerCase())))].slice(0, 25).join(', ')}.
+
+Ссылки: ${cfg.links.map((l) => `[${l.label}](${l.url})`).join(' · ')} · [RSS](${absUrl('feed.xml')}) · [Полные тексты](${absUrl('llms-full.txt')})
+`;
+await writeFile(path.join(DIST, 'llms.txt'), `${llmsIntro}
+## Статьи
+
+${items.filter((a) => a.kind === 'article').map((a) => `- [${a.title}](${absUrl(`articles/${a.slug}/`)}) (${a.published.slice(0, 10)}): ${a.lead.slice(0, 220).replace(/\s+\S*$/, '')}…`).join('\n')}
+
+## Заметки
+
+${items.filter((a) => a.kind === 'note').map((a) => `- [${a.title}](${absUrl(`articles/${a.slug}/`)}) (${a.published.slice(0, 10)})`).join('\n')}
+
+## Проекты
+
+${cfg.projects.map((p) => `- [${p.name}](${p.url}): ${p.description}`).join('\n')}
+`);
+await writeFile(path.join(DIST, 'llms-full.txt'), `${llmsIntro}
+${items.map((a) => `
+---
+
+# ${a.title}
+
+URL: ${absUrl(`articles/${a.slug}/`)}
+Опубликовано: ${a.published.slice(0, 10)} · Автор: ${cfg.author} · Теги: ${a.tags.join(', ')}
+
+${toMarkdown(a.html)}
+`).join('\n')}`);
+if (cfg.indexNowKey) await writeFile(path.join(DIST, `${cfg.indexNowKey}.txt`), cfg.indexNowKey);
+
 await writeFile(path.join(DIST, 'robots.txt'), `User-agent: *\nAllow: /\nSitemap: ${absUrl('sitemap.xml')}\n`);
 await writeFile(path.join(DIST, '404.html'), layout({
   title: 'Страница не найдена', description: 'Страница не найдена', canonical: '404.html',
