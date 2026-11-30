@@ -1,0 +1,18 @@
+{
+  "name": "perf-engineer-site",
+  "private": true,
+  "type": "module",
+  "description": "Сайт performance-инженера: статьи с Хабра → статический сайт",
+  "scripts": {
+    "sync": "node scripts/sync-habr.mjs",
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/build.mjs && node scripts/serve.mjs",
+    "update": "node scripts/sync-habr.mjs && node scripts/build.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "highlight.js": "^11.12.0"
+  }
+}

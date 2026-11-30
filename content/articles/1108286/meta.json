@@ -1,0 +1,41 @@
+{
+  "id": "1108286",
+  "title": "Как пушить на прод без секретов: подключаем готовый Github Action для деплоя на VPS",
+  "slug": "kak-pushit-na-prod-bez-sekretov-podklyuchaem-gotovyy-github-action",
+  "kind": "article",
+  "published": "2026-11-16T09:23:23+00:00",
+  "habrUrl": "https://habr.com/ru/articles/1108286/",
+  "lead": "Недавно я опубликовал на Хабре разбор архитектуры своего open-source инструмента cd ( Dmitry-Fedotov-Dev/cd ) — легковесной self-hosted системы доставки кода на свой VPS через OpenID Connect (OIDC). Вместо приватных SSH-ключей и статических токенов в настройках репозитория система использует одноразовые подписанные JWT от самой CI-платформы. Сегодня практическое продолжение цикла: клиентская часть оформлена в официальный GitHub Action cd deploy ( uses: Dmitry-Fedotov-Dev/cd@v1 ) в GitHub Marketplace. Под катом — воспроизводимая инструкция без лишней теории: паспорт экшена, быстрый старт (в одну команду или за 3 шага), требования к контейнеру, три готовых сценария ( bundle со сборкой в CI, монорепозиторий и ручной откат через workflow_dispatch ), а также таблица диагностики кодов CD-RESULT .",
+  "cover": "img/63013ba9edad7d14abc5542ecf4a948b-bccfad.webp",
+  "readingTime": 10,
+  "complexity": "low",
+  "format": "tutorial",
+  "hubs": [
+    "DevOps",
+    "GitHub",
+    "Open source",
+    "Информационная безопасность",
+    "Настройка Linux"
+  ],
+  "tags": [
+    "github actions",
+    "oidc",
+    "деплой на сервер",
+    "devops",
+    "docker",
+    "self-hosted",
+    "open source",
+    "без ssh",
+    "без секретов",
+    "автоматизация деплоя"
+  ],
+  "stats": {
+    "comments": 0,
+    "favorites": 8,
+    "reads": 486,
+    "score": 2,
+    "reach": 6804
+  },
+  "contentHash": "c0f488834ad4c97fa1fecf2380a9fef0fde349ee",
+  "syncedAt": "2026-11-30T18:31:33.877Z"
+}

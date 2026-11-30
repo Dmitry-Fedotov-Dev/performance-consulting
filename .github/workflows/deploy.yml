@@ -1,0 +1,85 @@
+# Сайт: синхронизация статей с Хабра → сборка → деплой на VPS через cd (OIDC, без SSH-ключей).
+#
+# Когда запускается:
+#   push в main            — всегда собирает и деплоит
+#   каждые 3 часа          — забирает новое с Хабра; деплоит и коммитит content/, только если появились новые или изменённые публикации
+#   вручную (Run workflow) — deploy / status / logs / rollback
+#
+# На сервере проект разрешён один раз:
+#   cdctl project add performance-consulting --repo Dmitry-Fedotov-Dev/performance-consulting \
+#     --branch main --environment production --type static --health / --domain performance-consulting.openline.one
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Действие cd
+        type: choice
+        options: [deploy, status, logs, rollback]
+        default: deploy
+
+permissions:
+  contents: write # закоммитить выгруженные статьи обратно в репозиторий
+  id-token: write # OIDC-токен — единственный «ключ» для деплоя
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name != 'workflow_dispatch' || inputs.action == 'deploy'
+
+      - uses: actions/setup-node@v4
+        if: github.event_name != 'workflow_dispatch' || inputs.action == 'deploy'
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Зависимости
+        if: github.event_name != 'workflow_dispatch' || inputs.action == 'deploy'
+        run: |
+          npm ci
+          command -v convert >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick; }
+
+      - name: Синхронизация с Хабром
+        id: sync
+        if: github.event_name != 'workflow_dispatch' || inputs.action == 'deploy'
+        # Хабр недоступен — не повод не задеплоить то, что уже есть в репозитории
+        continue-on-error: ${{ github.event_name != 'schedule' }}
+        run: npm run sync
+
+      - name: Сборка
+        if: github.event_name != 'workflow_dispatch' || inputs.action == 'deploy'
+        run: |
+          npm run build
+          cd dist && tar -czf ../bundle.tar.gz *
+          echo "bundle: $(du -h ../bundle.tar.gz | cut -f1), файлов: $(find . -type f | wc -l)"
+
+      - name: Сохранить выгрузку в репозиторий
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add content
+          git diff --cached --quiet || git commit -m "content: синхронизация с Хабром (+${{ steps.sync.outputs.new }} новых, ~${{ steps.sync.outputs.updated }} изменённых)"
+          git push
+
+      - name: Деплой
+        if: github.event_name != 'schedule' || steps.sync.outputs.changed == 'true'
+        uses: Dmitry-Fedotov-Dev/cd@v1
+        with:
+          server: ${{ vars.CD_SERVER }}
+          project: performance-consulting
+          action: ${{ inputs.action || 'deploy' }}
+          bundle: ${{ (github.event_name != 'workflow_dispatch' || inputs.action == 'deploy') && 'bundle.tar.gz' || '' }}

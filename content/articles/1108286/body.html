@@ -1,0 +1,139 @@
+<p>Недавно я <a href="https://habr.com/ru/articles/1106874/">опубликовал на Хабре разбор архитектуры</a> своего open-source инструмента <strong>cd</strong> (<code>Dmitry-Fedotov-Dev/cd</code>) — легковесной self-hosted системы доставки кода на свой VPS через OpenID Connect (OIDC). Вместо приватных SSH-ключей и статических токенов в настройках репозитория система использует одноразовые подписанные JWT от самой CI-платформы.</p><p>Сегодня практическое продолжение цикла: клиентская часть оформлена в официальный GitHub Action <a href="https://github.com/marketplace/actions/cd-deploy"><strong>cd deploy</strong></a> (<code>uses: Dmitry-Fedotov-Dev/cd@v1</code>) в GitHub Marketplace. Под катом — воспроизводимая инструкция без лишней теории: паспорт экшена, быстрый старт (в одну команду или за 3 шага), требования к контейнеру, три готовых сценария (<code>bundle</code> со сборкой в CI, монорепозиторий и ручной откат через <code>workflow_dispatch</code>), а также таблица диагностики кодов <code>CD-RESULT</code>.</p><h3>Паспорт инструмента и совместимость (TL;DR)</h3><div><div class="table"><table><tbody><tr><th><p align="left">Параметр</p></th><th><p align="left">Значение / Спецификация</p></th></tr><tr><td><p align="left">Инструмент и репозиторий</p></td><td><p align="left"><code>cd</code> — <a href="https://github.com/Dmitry-Fedotov-Dev/cd">github.com/Dmitry-Fedotov-Dev/cd</a> (лицензия MIT)</p></td></tr><tr><td><p align="left">GitHub Action (Marketplace)</p></td><td><p align="left"><code>Dmitry-Fedotov-Dev/cd@v1</code> (<a href="https://github.com/marketplace/actions/cd-deploy">cd deploy</a>); для фиксации версии используйте тег <code>@vX.Y.Z</code></p></td></tr><tr><td><p align="left">Серверные компоненты</p></td><td><p align="left">Демон <code>cdd</code> (<code>systemd</code>, слушает <code>127.0.0.1</code> за reverse proxy) и CLI <code>cdctl</code> (Go, без внешних зависимостей)</p></td></tr><tr><td><p align="left">Протокол авторизации</p></td><td><p align="left"><code>cd protocol v1</code> поверх HTTPS: OIDC JWT (<code>RS256</code>), проверка <code>aud</code> (<code>CD_SERVER</code>), <code>repository</code>, <code>ref</code>, <code>environment</code></p></td></tr><tr><td><p align="left">Типы проектов (<code>--type</code>)</p></td><td><p align="left"><code>node</code>, <code>static</code>, <code>dockerfile</code></p></td></tr><tr><td><p align="left">Другие поддерживаемые CI</p></td><td><p align="left">GitLab CI (<code>gitlab/deploy.yml</code> с <code>id_tokens</code>), любой shell-клиент (<code>deploy.sh</code>)</p></td></tr><tr><td><p align="left">Требования к серверу (VPS)</p></td><td><p align="left">Linux с Docker, <code>systemd</code> и reverse proxy (из коробки поддержаны Caddy и автоматизация DNS через Porkbun)</p></td></tr></tbody></table></div></div><h3>Предусловия: что должно быть готово на VPS и в приложении</h3><p>Большинство ошибок первого запуска связано не с YAML в GitHub Actions, а с невыполнением контракта серверной части <code>cdd</code> и песочницы контейнера.</p><h4>Установка демона cdd на сервер</h4><p>Если управляющий демон <code>cdd</code> ещё не развёрнут на вашем VPS, установите <code>cdd</code> и <code>cdctl</code> от имени <code>root</code> (установщик проверяет контрольные суммы <code>checksums.txt</code> и затрагивает только <code>/usr/local/bin/cd*</code>, <code>/etc/cdd</code> и <code>/var/lib/cdd</code>):</p><pre><code class="bash">curl -fsSLO https://raw.githubusercontent.com/Dmitry-Fedotov-Dev/cd/v1/install.sh
+sudo bash install.sh --public-url https://deploy.example.com
+</code></pre><p>Значение <code>--public-url</code> (и будущая переменная <code>CD_SERVER</code> в GitHub) <strong>обязательно</strong> должно использовать HTTPS и записываться <strong>строго без завершающего слеша</strong> (<code>https://deploy.example.com</code>, а не <code>https://deploy.example.com/</code>). Сервер проверяет совпадение <code>aud</code> внутри OIDC-токена по точному строковому равенству.</p><h4>Контракт запускаемого приложения в песочнице cdd</h4><p>Демон <code>cdd</code> запускает каждый релиз в изолированном Docker-контейнере. Чтобы контейнер прошёл проверку здоровья и не откатился к предыдущему релизу, приложение должно соблюдать пять правил:</p><ul><li><p>Процесс слушает порт из переменной окружения <code>$PORT</code> (по умолчанию <code>3000</code>).</p></li><li><p>Приложение отвечает HTTP <code>200</code> на запрос к <code>/healthz</code> в течение <code>90</code> секунд (<code>health_timeout_sec</code>).</p></li><li><p>Контейнер выполняется от непривилегированного пользователя <code>UID 10001</code> (все Linux capabilities сброшены, включён <code>no-new-privileges</code>, swap отключён, порт привязан только к <code>127.0.0.1</code>).</p></li><li><p>Корневая файловая система смонтирована в режиме <strong>read-only</strong>. Запись разрешена только в <code>/tmp</code> (<code>tmpfs</code> в памяти) и в постоянный каталог данных проекта <code>/var/lib/cdd/projects/&lt;name&gt;/data</code> (задаётся флагом <code>--data</code>).</p></li><li><p>Секреты времени выполнения (строки подключения к БД, API-ключи) <strong>никогда не хранятся в репозитории или GitHub Secrets</strong> — они размещаются только на VPS в <code>env_file</code> проекта.</p></li></ul><h3>Быстрый старт: в одну команду или за 3 шага</h3><h4>Вариант А: подключение репозитория в одну команду через init.sh</h4><p>Если проект уже зарегистрирован на сервере (см. Шаг 1 ниже), а локально в папке репозитория у вас авторизован GitHub CLI (<code>gh</code>), настроить <code>.github/workflows/deploy.yml</code> и переменную <code>CD_SERVER</code> можно одним скриптом:</p><pre><code class="bash">curl -fsSLO https://raw.githubusercontent.com/Dmitry-Fedotov-Dev/cd/v1/init.sh
+bash init.sh my-app https://deploy.example.com
+</code></pre><p>Скрипт <code>init.sh</code> проверит доступность сервера через <code>GET /v1/healthz</code>, создаст workflow-файл для проекта <code>my-app</code>, запишет переменную <code>CD_SERVER</code>, закоммитит изменения и выполнит <code>git push</code>, сразу запустив первый деплой.</p><h4>Вариант Б, Шаг 1: регистрация проекта на VPS через cdctl project add</h4><p>Создайте проект на сервере и привяжите его к конкретному репозиторию, ветке и окружению (обратите внимание на обязательную подкоманду <code>project</code>):</p><pre><code class="bash">sudo cdctl project add my-app \
+  --repo Dmitry-Fedotov-Dev/my-app \
+  --branch main \
+  --environment production \
+  --type node \
+  --domain app.example.com
+</code></pre><p>С этого момента демон <code>cdd</code> будет принимать запросы для <code>my-app</code> только при наличии валидного OIDC-токена GitHub Actions, выпущенного именно для ветки <code>main</code> и окружения <code>production</code> репозитория <code>Dmitry-Fedotov-Dev/my-app</code>.</p><p>Если на сервере заранее настроена связка с Porkbun DNS (<code>sudo cdctl domain setup --zone example.com --ip 203.0.113.10</code>), утилита предложит создать DNS-запись и сгенерирует HTTPS-конфигурацию Caddy в <code>/etc/caddy/cd/my-app.caddy</code>. Если домен уже направлен на сервер вручную (например, wildcard-записью), будет создан только сайт Caddy.</p><h4>Вариант Б, Шаг 2: создание переменной CD_SERVER в GitHub</h4><p>В настройках репозитория на GitHub откройте <strong>Settings → Secrets and variables → Actions → вкладка Variables</strong> (именно <em>Variables</em>, а не <em>Secrets</em>, поскольку URL деплой-сервера не является секретом) и создайте одну переменную:</p><ul><li><p><strong>Name:</strong> <code>CD_SERVER</code></p></li><li><p><strong>Value:</strong> <code>https://deploy.example.com</code> (строго без завершающего слеша)</p></li></ul><h4>Вариант Б, Шаг 3: создание workflow .github/workflows/deploy.yml</h4><p>Добавьте в репозиторий файл <code>.github/workflows/deploy.yml</code>:</p><pre><code class="yaml">name: Deploy to Production
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy via cd
+        uses: Dmitry-Fedotov-Dev/cd@v1
+        with:
+          server: ${{ vars.CD_SERVER }}
+          project: my-app
+</code></pre><p><strong>Обязательные требования к конфигурации workflow:</strong></p><ul><li><p>Строка <code>id-token: write</code> в <code>permissions</code> обязательна — без неё раннер не сможет получить одноразовый OIDC JWT от GitHub.</p></li><li><p>Значение <code>environment: production</code> должно совпадать с флагом <code>--environment</code> на сервере (если при вызове <code>cdctl project add</code> окружение не задавалось, блок <code>environment</code> можно убрать, однако для продакшена его рекомендуется сохранять как дополнительный контур защиты).</p></li></ul><h4>Вариант Б, Шаг 4: верификация первого деплоя</h4><p>После <code>git push origin main</code> перейдите во вкладку <strong>Actions</strong> вашего репозитория. Экшен <code>Dmitry-Fedotov-Dev/cd@v1</code> выполнит четыре последовательных шага:</p><ol><li><p>Запросит у GitHub временный OIDC-токен с полем <code>aud</code>, равным <code>vars.CD_SERVER</code>.</p></li><li><p>Упакует текущий коммит с помощью <code>git archive</code>.</p></li><li><p>Передаст <code>tar.gz</code> по HTTPS и начнёт в реальном времени стримить лог сборки (в отдельном BuildKit-контейнере с лимитами по умолчанию <code>1 GB</code> RAM, <code>1</code> CPU и <code>15</code> минут) и старта контейнера в консоль GitHub Actions.</p></li><li><p>Завершит вывод статусной строкой <code>CD-RESULT: 0 ok</code>, а при сбое сборки или провале <code>/healthz</code> автоматически вернёт предыдущий контейнер <code>cd-my-app-old</code>.</p></li></ol><p>Для проверки состояния с сервера используйте <code>cdctl project list</code> и <code>cdctl top</code>, а доступность самого демона без авторизации можно проверить запросом <code>curl -fsS https://deploy.example.com/v1/healthz</code> (ожидаемый ответ: <code>{"ok":true,"version":"..."}</code>).</p><h3>Спецификация входных параметров GitHub Action Dmitry-Fedotov-Dev/cd@v1</h3><div><div class="table"><table><tbody><tr><th><p align="left">Параметр (<code>with:</code>)</p></th><th><p align="left">Обязательный</p></th><th><p align="left">По умолчанию</p></th><th><p align="left">Назначение и допустимые значения</p></th></tr><tr><td><p align="left"><code>server</code></p></td><td><p align="left">Да</p></td><td><p align="left">—</p></td><td><p align="left">Публичный HTTPS URL сервера <code>cdd</code> без слеша на конце (обычно <code>${{ vars.CD_SERVER }}</code>)</p></td></tr><tr><td><p align="left"><code>project</code></p></td><td><p align="left">Да</p></td><td><p align="left">—</p></td><td><p align="left">Имя проекта, зарегистрированное на сервере командой <code>cdctl project add</code></p></td></tr><tr><td><p align="left"><code>action</code></p></td><td><p align="left">Нет</p></td><td><p align="left"><code>deploy</code></p></td><td><p align="left">Действие протокола <code>cd protocol v1</code>: <code>deploy</code>, <code>status</code>, <code>logs</code>, <code>rollback</code></p></td></tr><tr><td><p align="left"><code>bundle</code></p></td><td><p align="left">Нет</p></td><td><p align="left">—</p></td><td><p align="left">Путь к готовому архиву <code>.tar.gz</code> (отменяет вызов <code>git archive</code>)</p></td></tr><tr><td><p align="left"><code>paths</code></p></td><td><p align="left">Нет</p></td><td><p align="left">—</p></td><td><p align="left">Список директорий или файлов через пробел для сужения архивации исходников</p></td></tr><tr><td><p align="left"><code>lines</code></p></td><td><p align="left">Нет</p></td><td><p align="left">—</p></td><td><p align="left">Число строк журнала для <code>action: logs</code> (передаётся в протокольный параметр <code>&amp;n={lines}</code>, диапазон <code>1–1000</code>)</p></td></tr></tbody></table></div></div><h3>Боевые рецепты для повседневных задач</h3><h4>Рецепт 1. Сборка артефактов в CI и отправка готового бандла (bundle)</h4><p>В комментариях к первой статье справедливо отмечалось, что сборка кода на самом продакшен-VPS нагружает слабый сервер и повышает риски при работе с тяжёлыми или недоверенными зависимостями. Вынос компиляции в раннер GitHub Actions с передачей готового архива через <code>bundle</code> решает обе задачи: на сервер попадает только собранный бинарник без исходников и компиляторов.</p><p><strong>Предусловие на сервере:</strong> поскольку в бандле передаётся собственный <code>Dockerfile</code>, проект на сервере нужно зарегистрировать с флагом <code>--type dockerfile</code> (включайте этот тип только для доверенных проектов):</p><pre><code class="bash">sudo cdctl project add my-app \
+  --repo Dmitry-Fedotov-Dev/my-app \
+  --branch main \
+  --environment production \
+  --type dockerfile \
+  --domain app.example.com
+</code></pre><p><strong>Workflow со сборкой бинарника Go в CI:</strong></p><pre><code class="yaml">name: Build and Deploy Bundle
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build binary and pack bundle
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o server ./cmd/app
+          tar -czf bundle.tar.gz server Dockerfile
+
+      - name: Deploy pre-built bundle
+        uses: Dmitry-Fedotov-Dev/cd@v1
+        with:
+          server: ${{ vars.CD_SERVER }}
+          project: my-app
+          bundle: bundle.tar.gz
+</code></pre><p><strong>Требования к </strong><code><strong>bundle.tar.gz</strong></code><strong> и </strong><code><strong>Dockerfile</strong></code><strong>:</strong> архив не должен содержать симлинков, жёстких ссылок, файлов устройств, абсолютных путей или сегментов <code>..</code>. По умолчанию допустимый размер — до <code>50 МБ</code> в сжатом виде (<code>max_bundle_mb</code>) и до <code>300 МБ</code> / <code>20 000</code> файлов после распаковки. Внутри контейнера процесс будет запущен от <code>UID 10001</code> с корневой файловой системой в режиме read-only, поэтому скомпилированный бинарник должен иметь права на чтение и выполнение для всех пользователей, слушать <code>$PORT</code> и отвечать на <code>/healthz</code>.</p><h4>Рецепт 2. Выборочный деплой из монорепозитория (paths)</h4><p>Чтобы не передавать весь монорепозиторий и запускать деплой только при изменениях конкретного сервиса, скомбинируйте фильтр <code>on.push.paths</code> в триггере GitHub Actions со входом <code>paths</code> в <code>Dmitry-Fedotov-Dev/cd@v1</code>:</p><pre><code class="yaml">name: Deploy API Service (Monorepo)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "services/api/**"
+      - "deploy/Dockerfile"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy API service
+        uses: Dmitry-Fedotov-Dev/cd@v1
+        with:
+          server: ${{ vars.CD_SERVER }}
+          project: api-service
+          paths: "services/api deploy/Dockerfile"
+</code></pre><p><strong>Учитывайте правила распаковки:</strong> параметр <code>paths</code> ограничивает список файлов, попадающих в архив, при этом по спецификации <code>cd protocol v1</code> сервер срезает только один общий каталог верхнего уровня (префикс вида <code>app/</code>). Убедитесь, что пути внутри архива (<code>services/api/...</code>, <code>deploy/Dockerfile</code>) совпадают со структурой, которую ожидает ваш <code>Dockerfile</code> или конфигурация проекта.</p><h4>Рецепт 3. Откат, логи и статус без захода по SSH (workflow_dispatch)</h4><p>Для ручного просмотра статуса, логов или отката релиза прямо из браузера или мобильного приложения GitHub добавьте отдельный workflow. Шаг <code>actions/checkout</code> для этих операций не требуется:</p><pre><code class="yaml">name: Prod Control
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Команда управления релизом"
+        type: choice
+        required: true
+        options:
+          - status
+          - logs
+          - rollback
+        default: status
+      lines:
+        description: "Количество строк лога (для logs, 1–1000)"
+        type: string
+        required: false
+        default: "150"
+
+permissions:
+  id-token: write
+
+jobs:
+  control:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Run cd control action
+        uses: Dmitry-Fedotov-Dev/cd@v1
+        with:
+          server: ${{ vars.CD_SERVER }}
+          project: my-app
+          action: ${{ inputs.action }}
+          lines: ${{ inputs.lines }}
+</code></pre><p><strong>Два обязательных условия срабатывания:</strong> во-первых, при ручном запуске (<code>Run workflow</code>) выбирайте именно ту ветку (<code>main</code>), которая разрешена в <code>cdctl project add</code>, иначе GitHub запишет в OIDC-токен другую ветку в поле <code>ref</code> и <code>cdd</code> вернёт отказ <code>5</code>. Во-вторых, если для проекта настроен флаг <code>--environment production</code>, секция <code>environment: production</code> в <code>Prod Control</code> также обязательна.</p><h3>Диагностика ошибок и коды ответа CD-RESULT</h3><p>Ошибки до старта потоковой отдачи логов возвращаются стандартными HTTP-статусами (<code>400</code>, <code>401</code>, <code>403</code>, <code>404</code>, <code>413</code>). После начала стриминга <code>text/plain</code> HTTP-статус всегда <code>200</code>, а итог операции определяет финальная строка <code>CD-RESULT: &lt;код&gt; &lt;сообщение&gt;</code>. Если соединение оборвалось до появления <code>CD-RESULT</code>, это расценивается как код <code>3</code> — состояние нужно перепроверить командой <code>status</code>.</p><div><div class="table"><table><tbody><tr><th><p align="left">Код <code>CD-RESULT</code></p></th><th><p align="left">Значение</p></th><th><p align="left">Типичная причина</p></th><th><p align="left">Решение</p></th></tr><tr><td><p align="left"><code>0</code></p></td><td><p align="left">Успех (<code>ok</code>)</p></td><td><p align="left">Новый релиз ответил на <code>/healthz</code> и обслуживает трафик; прежний контейнер удалён</p></td><td><p align="left">Действий не требуется</p></td></tr><tr><td><p align="left"><code>1</code></p></td><td><p align="left">Ошибка сборки или старта</p></td><td><p align="left">Исчерпаны лимиты сборки (<code>1 GB</code> / <code>1 CPU</code> / <code>15 мин</code>), сбой старта или таймаут <code>/healthz</code> (<code>90</code> с)</p></td><td><p align="left">Проверить <code>$PORT</code>, <code>/healthz</code>, запись только в <code>/tmp</code>/<code>--data</code>; прежний релиз продолжает работать</p></td></tr><tr><td><p align="left"><code>2</code></p></td><td><p align="left">Архив отклонён</p></td><td><p align="left">Симлинки, <code>..</code>, абсолютный путь в <code>bundle.tar.gz</code>, либо превышены <code>50 МБ</code> / <code>300 МБ</code> / <code>20 000</code> файлов</p></td><td><p align="left">Проверить содержимое <code>tar -tzf bundle.tar.gz</code> и размер архива</p></td></tr><tr><td><p align="left"><code>3</code></p></td><td><p align="left">Сервер занят или обрыв связи</p></td><td><p align="left">На этом VPS уже идёт другой деплой/откат (лимит <code>1</code> операция одновременно) или превышены <code>6</code> операций в час (<code>deploys_per_hour</code>)</p></td><td><p align="left">Дождаться завершения активной задачи и проверить статус (<code>action: status</code>)</p></td></tr><tr><td><p align="left"><code>4</code></p></td><td><p align="left">Некорректный запрос</p></td><td><p align="left">Неверные параметры экшена, формат SHA коммита (требуется <code>7–64</code> hex-символа) или некорректное значение <code>lines</code></p></td><td><p align="left">Исправить блок <code>with:</code> в workflow</p></td></tr><tr><td><p align="left"><code>5</code></p></td><td><p align="left">Доступ запрещён</p></td><td><p align="left">Нет <code>id-token: write</code>, лишний <code>/</code> в <code>CD_SERVER</code>, запуск не с той ветки/<code>environment</code> или проект не зарегистрирован</p></td><td><p align="left">Проверить <code>CD_SERVER</code>, <code>permissions</code>, ветку запуска и <code>cdctl project list</code></p></td></tr></tbody></table></div></div><p>При необходимости журнал самого демона на VPS читается командой <code>journalctl -u cdd</code>, аварийная остановка и запуск выполняются через <code>sudo cdctl stop my-app</code> / <code>sudo cdctl start my-app</code>, а для тиражирования одного билда на несколько доменов и БД предусмотрено клонирование (<code>sudo cdctl project clone</code>).</p><h3>Частые вопросы (FAQ)</h3><h4>Куда складывать переменные окружения и секреты приложения, если не использовать GitHub Secrets?</h4><p>Секреты приложения (<code>DATABASE_URL</code>, токены внешних API, ключи шифрования) хранятся исключительно на VPS в <code>env_file</code> конкретного проекта. Они передаются контейнеру при запуске на сервере и никогда не попадают в репозиторий, GitHub Actions или архив бандла.</p><h4>Поддерживает ли сервер cdd деплой из GitLab CI или обычного shell-скрипта?</h4><p>Да. В том же репозитории <code>Dmitry-Fedotov-Dev/cd</code> есть готовый шаблон <code>gitlab/deploy.yml</code> (подключается через <code>include: remote</code> и <code>extends: .cd-deploy</code> с нативными <code>id_tokens</code> GitLab CI) и автономный клиент <code>deploy.sh</code>, принимающий токен через переменную окружения <code>CD_ID_TOKEN</code> или <code>CD_TOKEN</code>.</p><h4>Что происходит с работающим сервисом во время деплоя и отката?</h4><p>На время распаковки и сборки образа прежний контейнер продолжает обслуживать запросы. Для переключения версии <code>cdd</code> останавливает действующий контейнер (сохраняя его как <code>cd-&lt;project&gt;-old</code>), запускает новый и ждёт ответа от <code>/healthz</code>. Если проверка не пройдена в пределах таймаута, демон выводит хвост логов упавшего контейнера, удаляет его, снова запускает <code>cd-&lt;project&gt;-old</code> и завершает задачу с кодом <code>1</code>.</p><h4>Как зафиксировать версию GitHub Action и проверить подлинность бинарников сервера?</h4><p>Тег <code>Dmitry-Fedotov-Dev/cd@v1</code> автоматически подтягивает совместимые обновления первой мажорной ветки. Для жёсткой фиксации версии используйте конкретный тег патч-релиза <code>Dmitry-Fedotov-Dev/cd@vX.Y.Z</code>, а архивы релизов <code>cdd</code> и <code>cdctl</code> можно дополнительно проверять через криптографическую аттестацию происхождения GitHub (<code>gh attestation verify</code>).</p><hr/><h3>Полезные ссылки</h3><ul><li><p>GitHub Action в Marketplace: <a href="https://github.com/marketplace/actions/cd-deploy">cd deploy (<code>Dmitry-Fedotov-Dev/cd</code>)</a></p></li><li><p>Исходный код, шаблоны и спецификация протокола: <a href="https://github.com/Dmitry-Fedotov-Dev/cd">github.com/Dmitry-Fedotov-Dev/cd</a></p></li><li><p>Первая часть цикла (теория OIDC, архитектура и сравнение подходов): <a href="https://habr.com/ru/articles/1106874/">Деплой на VPS по push без SSH-ключей в CI: архитектура cd, механика OIDC и границы применимости</a></p></li></ul><p>Если вы уже пробовали <code>cd</code> в своих проектах, расскажите в комментариях: где вы предпочитаете собирать тяжёлые артефакты — в раннере CI через <code>bundle</code> или прямо на сервере — и каких сценариев не хватает в следующей версии экшена? Буду рад обратной связи и баг-репортам в Issues на GitHub.</p>
